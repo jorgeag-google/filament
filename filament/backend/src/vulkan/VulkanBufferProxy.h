@@ -48,7 +48,17 @@ public:
     VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
             uint32_t byteOffset, uint32_t numBytes);
 
+    // Records pre-copy/post-copy barriers and vkCmdCopyBuffer from an already-populated staging
+    // segment into `dstBuffer`, acquiring `dstBuffer` and `stage` on the command buffer and
+    // marking `dstBuffer` in flight. Must be called on the backend thread outside a render pass.
+    static VulkanCommandBuffer& recordCopyFromStage(VulkanCommands& commands,
+            fvkmemory::resource_ptr<VulkanBuffer>& dstBuffer,
+            fvkmemory::resource_ptr<VulkanStage::Segment> const& stage,
+            uint32_t byteOffset, uint32_t numBytes);
+
     VkBuffer getVkBuffer() const noexcept;
+
+    fvkmemory::resource_ptr<VulkanBuffer> const& getBuffer() const noexcept { return mBuffer; }
 
     // Records that `commands` reads from this buffer: the command buffer holds the backing
     // VulkanBuffer until it completes, and loadFromCpu() will not memcpy into it (and will issue a
