@@ -491,6 +491,8 @@ struct VulkanIndexBuffer : public HwIndexBuffer, fvkmemory::Resource {
 
     inline VkBuffer getVkBuffer() const noexcept { return mBuffer.getVkBuffer(); }
 
+    inline VulkanBufferProxy* getBufferProxy() noexcept { return &mBuffer; }
+
     inline void referencedBy(VulkanCommandBuffer& commands,
             fvkutils::CommandBufferAgeCounter const& ageCounter) {
         mBuffer.referencedBy(commands, ageCounter);
@@ -514,6 +516,8 @@ struct VulkanBufferObject : public HwBufferObject, fvkmemory::Resource {
     }
 
     inline VkBuffer getVkBuffer() const noexcept { return mBuffer.getVkBuffer(); }
+
+    inline VulkanBufferProxy* getBufferProxy() noexcept { return &mBuffer; }
 
     inline void referencedBy(VulkanCommandBuffer& commands,
             fvkutils::CommandBufferAgeCounter const& ageCounter) {
