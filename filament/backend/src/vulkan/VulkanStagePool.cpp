@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 
 static constexpr uint32_t TIME_BEFORE_EVICTION = 3;
 
@@ -94,13 +95,20 @@ fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::acquireStage(size
     // equal to the requested size.
     auto iter = mStages.lower_bound(numBytes);
 
+    // Align offsets to the LCM of the caller's requested alignment and nonCoherentAtomSize so that
+    // concurrent cache flushes on the worker and backend threads (including 3-channel RGB texel
+    // blocks) never split a shared cache atom.
+    VkDeviceSize const atomSize = std::max<VkDeviceSize>(mDeviceLimits->nonCoherentAtomSize, 1);
+    VkDeviceSize const effectiveAlignment =
+            alignment == 0 ? atomSize : std::lcm<VkDeviceSize>(alignment, atomSize);
+
     // If we have potential buffer candidates, loop through and try to find one
     // that works with our alignment. Also, set the offset for the buffer.
     // If we have no buffer, create a new one.
     VulkanStage* pStage = nullptr;
     uint32_t segmentOffset = 0;
     while (iter != mStages.end()) {
-        VkDeviceSize const offset = alignValue(iter->second->currentOffset(), alignment);
+        VkDeviceSize const offset = alignValue(iter->second->currentOffset(), effectiveAlignment);
 
         // Check if there's space.
         if (iter->second->capacity() >= offset + numBytes) {

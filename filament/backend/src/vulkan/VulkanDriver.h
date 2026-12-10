@@ -21,6 +21,7 @@
 #include "VulkanBufferCache.h"
 #include "VulkanConstants.h"
 #include "VulkanContext.h"
+#include "VulkanCopyEngine.h"
 #include "VulkanFboCache.h"
 #include "VulkanHandles.h"
 #include "VulkanMemory.h"
@@ -50,6 +51,8 @@
 #include <utils/FixedCapacityVector.h>
 #include <utils/Allocator.h>
 #include <utils/compiler.h>
+
+#include <memory>
 
 namespace test {
 struct SkipFrameTestPeer;
@@ -158,6 +161,10 @@ private:
         return !bool(mCurrentRenderPass.renderTarget);
     }
 
+    bool isInRenderPass() const noexcept {
+        return mCurrentRenderPass.commandBuffer != nullptr;
+    }
+
     JobQueue* getJobQueue() const noexcept { return mJobQueue.get(); }
     JobWorker* getJobWorker() const noexcept { return mJobWorker.get(); }
 
@@ -244,6 +251,12 @@ private:
 
     JobQueue::Ptr mJobQueue;
     JobWorker::Ptr mJobWorker;
+
+    // Phase 1: dedicated queue/worker for async buffer uploads coordinated by VulkanCopyEngine.
+    // Unified with mJobQueue/mJobWorker in Phase 2 when async texture uploads migrate as well.
+    JobQueue::Ptr mBufferJobQueue;
+    JobWorker::Ptr mBufferJobWorker;
+    std::unique_ptr<VulkanCopyEngine> mCopyEngine;
 
     // setAcquiredImage is a DECL_DRIVER_API_SYNCHRONOUS_N which means we don't necessarily have the
     // data to process it at call time. So we store it and process it during updateStreams.

@@ -1300,4 +1300,531 @@ TEST(AsyncUploadsAmortizedTest, DeferAsyncWorkDefersAmortizationJobs) {
     PlatformFactory::destroy(&platform);
 }
 
+// End-to-end tests for Vulkan Phase 1 VulkanCopyEngine (async buffer uploads via ThreadWorker and
+// AmortizationWorker, JOB_TAG routing, cancellation, zero-size uploads, FIFO ordering, and direct
+// backend-thread handle destruction).
+class VulkanCopyEngineTest : public ::testing::Test {
+protected:
+    struct Session {
+        Platform* platform = nullptr;
+        Driver* driver = nullptr;
+        std::unique_ptr<CommandBufferQueue> queue;
+        std::unique_ptr<CommandStream> api;
+        SwapChainHandle swapChain;
+
+        void flushAndExecute() {
+            queue->flush();
+            auto buffers = queue->waitForCommands();
+            for (auto& item : buffers) {
+                if (item.begin) {
+                    api->execute(item.begin);
+                    queue->releaseBuffer(item);
+                }
+            }
+        }
+
+        void flushAndWait() {
+            api->finish();
+            flushAndExecute();
+            driver->purge();
+        }
+
+        void shutdown() {
+            if (api && swapChain) {
+                api->destroySwapChain(swapChain);
+                swapChain.clear();
+            }
+            if (api && driver) {
+                flushAndWait();
+            }
+            api.reset();
+            queue.reset();
+            if (driver) {
+                driver->terminate();
+                delete driver;
+                driver = nullptr;
+            }
+            if (platform) {
+                PlatformFactory::destroy(&platform);
+                platform = nullptr;
+            }
+        }
+
+        ~Session() { shutdown(); }
+    };
+
+    bool initSession(Session& s, Platform::AsynchronousMode const mode) {
+        if (BackendTest::sBackend != Backend::VULKAN) {
+            return false;
+        }
+        auto backend = filament::backend::Backend::VULKAN;
+        s.platform = PlatformFactory::create(&backend);
+        if (!s.platform || backend != filament::backend::Backend::VULKAN) {
+            if (s.platform) {
+                PlatformFactory::destroy(&s.platform);
+            }
+            return false;
+        }
+
+        struct ConfigAccessor : BackendTest {
+            static Platform::DriverConfig get() { return getDriverConfig(); }
+        };
+        Platform::DriverConfig config = ConfigAccessor::get();
+        config.asynchronousMode = mode;
+        s.driver = s.platform->createDriver(nullptr, config);
+        if (!s.driver || !s.driver->isAsynchronousModeEnabled()) {
+            s.shutdown();
+            return false;
+        }
+
+        constexpr size_t kMinCommandBuffersSize = 1 * 1024 * 1024;
+        constexpr size_t kCommandBuffersSize = 3 * kMinCommandBuffersSize;
+        s.queue = std::make_unique<CommandBufferQueue>(
+                kMinCommandBuffersSize, kCommandBuffersSize, /*paused=*/false);
+        s.api = std::make_unique<CommandStream>(*s.driver, s.queue->getCircularBuffer());
+        s.swapChain = s.api->createSwapChainHeadless(16, 16, 0);
+        s.api->makeCurrent(s.swapChain, s.swapChain);
+        s.flushAndExecute();
+        return true;
+    }
+
+    static BufferDescriptor makeVerticesDesc(float2 const v0, float2 const v1, float2 const v2,
+            CallbackHandler* handler = nullptr, ReleaseRecord* release = nullptr) {
+        auto* verts = static_cast<float2*>(std::malloc(sizeof(float2) * 3));
+        verts[0] = v0;
+        verts[1] = v1;
+        verts[2] = v2;
+        if (release) {
+            return BufferDescriptor(verts, sizeof(float2) * 3, handler,
+                    [](void* buf, size_t, void* user) {
+                        std::free(buf);
+                        recordRelease(nullptr, 0, user);
+                    },
+                    release);
+        }
+        return BufferDescriptor(verts, sizeof(float2) * 3,
+                [](void* buf, size_t, void*) { std::free(buf); });
+    }
+
+    static BufferDescriptor makeIndicesDesc(uint32_t const i0, uint32_t const i1, uint32_t const i2,
+            CallbackHandler* handler = nullptr, ReleaseRecord* release = nullptr) {
+        auto* indices = static_cast<uint32_t*>(std::malloc(sizeof(uint32_t) * 3));
+        indices[0] = i0;
+        indices[1] = i1;
+        indices[2] = i2;
+        if (release) {
+            return BufferDescriptor(indices, sizeof(uint32_t) * 3, handler,
+                    [](void* buf, size_t, void* user) {
+                        std::free(buf);
+                        recordRelease(nullptr, 0, user);
+                    },
+                    release);
+        }
+        return BufferDescriptor(indices, sizeof(uint32_t) * 3,
+                [](void* buf, size_t, void*) { std::free(buf); });
+    }
+
+    static uint32_t drawAndReadCenter(Session& s, RenderTargetHandle rt,
+            VertexBufferInfoHandle vbih, RenderPrimitiveHandle rph, ProgramHandle program,
+            uint32_t const size) {
+        PipelineState ps{};
+        ps.program = program;
+        ps.primitiveType = PrimitiveType::TRIANGLES;
+        ps.vertexBufferInfo = vbih;
+        ps.rasterState.colorWrite = true;
+        ps.rasterState.depthWrite = false;
+        ps.rasterState.depthFunc = RasterState::DepthFunc::A;
+        ps.rasterState.culling = CullingMode::NONE;
+
+        RenderPassParams params{};
+        params.flags.clear = TargetBufferFlags::COLOR;
+        params.clearColor = { 0.0f, 0.0f, 1.0f, 1.0f }; // Blue background
+        params.flags.discardStart = TargetBufferFlags::ALL;
+        params.flags.discardEnd = TargetBufferFlags::NONE;
+        params.viewport = { 0, 0, size, size };
+
+        std::vector<uint8_t> pixels(size * size * 4, 0);
+        bool readDone = false;
+
+        s.api->beginFrame(0, 0, 1);
+        s.api->beginRenderPass(rt, params);
+        s.api->bindPipeline(ps);
+        s.api->bindRenderPrimitive(rph);
+        s.api->draw2(0, 3, 1);
+        s.api->endRenderPass();
+        s.api->readPixels(rt, 0, 0, size, size,
+                PixelBufferDescriptor(pixels.data(), pixels.size(), PixelDataFormat::RGBA,
+                        PixelDataType::UBYTE,
+                        [](void*, size_t, void* user) { *static_cast<bool*>(user) = true; },
+                        &readDone));
+        s.api->commit(s.swapChain);
+        s.api->endFrame(1);
+        s.flushAndWait();
+        EXPECT_TRUE(readDone);
+
+        size_t const center = (size / 2 * size + size / 2) * 4;
+        uint32_t color = 0;
+        std::memcpy(&color, pixels.data() + center, sizeof(color));
+        return color;
+    }
+
+    void runBufferUploadRenderTest(Platform::AsynchronousMode const mode) {
+        Session s;
+        if (!initSession(s, mode)) {
+            GTEST_SKIP() << "Vulkan async mode unavailable.";
+        }
+
+        constexpr uint32_t kSize = 16;
+        Cleanup cleanup(*s.api);
+        Shader shader = SharedShaders::makeShader(*s.api, cleanup,
+                ShaderRequest{
+                    .mVertexType = VertexShaderType::Noop,
+                    .mFragmentType = FragmentShaderType::White,
+                    .mUniformType = ShaderUniformType::None,
+                });
+
+        TextureHandle colorTex = cleanup.add(s.api->createTexture(SamplerType::SAMPLER_2D, 1,
+                TextureFormat::RGBA8, 1, kSize, kSize, 1,
+                TextureUsage::COLOR_ATTACHMENT | TextureUsage::BLIT_SRC | TextureUsage::SAMPLEABLE));
+        RenderTargetHandle rt = cleanup.add(s.api->createRenderTarget(TargetBufferFlags::COLOR,
+                kSize, kSize, 1, 0, { { colorTex } }, {}, {}));
+
+        AttributeArray attributes = { Attribute{
+            .offset = 0,
+            .stride = sizeof(float2),
+            .buffer = 0,
+            .type = ElementType::FLOAT2,
+            .flags = 0,
+        } };
+        VertexBufferInfoHandle vbih = cleanup.add(s.api->createVertexBufferInfo(1, 1, attributes));
+        VertexBufferHandle vbh = cleanup.add(s.api->createVertexBuffer(3, vbih));
+        BufferObjectHandle boh = cleanup.add(s.api->createBufferObject(sizeof(float2) * 3,
+                BufferObjectBinding::VERTEX, BufferUsage::STATIC));
+        IndexBufferHandle ibh = cleanup.add(s.api->createIndexBuffer(
+                ElementType::UINT, 3, BufferUsage::STATIC));
+        s.api->setVertexBufferObject(vbh, 0, boh);
+        RenderPrimitiveHandle rph = cleanup.add(
+                s.api->createRenderPrimitive(vbh, ibh, PrimitiveType::TRIANGLES));
+
+        MarkingHandler releaseHandler;
+        ReleaseRecord vbRelease;
+        ReleaseRecord ibRelease;
+        AsyncCallResult vbResult;
+        AsyncCallResult ibResult;
+
+        s.api->updateBufferObjectAsync(boh,
+                makeVerticesDesc({ -1.0f, -1.0f }, { 3.0f, -1.0f }, { -1.0f, 3.0f },
+                        &releaseHandler, &vbRelease),
+                0, nullptr, recordCallback, &vbResult);
+        s.api->updateIndexBufferAsync(ibh,
+                makeIndicesDesc(0, 1, 2, &releaseHandler, &ibRelease),
+                0, nullptr, recordCallback, &ibResult);
+        s.flushAndExecute();
+
+        // In THREAD_PREFERRED mode, tick() alone must drain completed preloads before any frame
+        // renders; in AMORTIZATION mode, skipFrame(NONE) advances the AmortizationWorker.
+        int attempts = 0;
+        while ((!vbResult.fired || !ibResult.fired) && attempts < 1000) {
+            if (mode == Platform::AsynchronousMode::THREAD_PREFERRED) {
+                s.api->tick();
+            } else {
+                s.api->skipFrame(SkipFrameFlags::NONE);
+            }
+            s.flushAndExecute();
+            s.driver->purge();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            ++attempts;
+        }
+        EXPECT_TRUE(vbResult.fired);
+        EXPECT_EQ(vbResult.status, AsyncCallStatus::COMPLETED);
+        EXPECT_TRUE(ibResult.fired);
+        EXPECT_EQ(ibResult.status, AsyncCallStatus::COMPLETED);
+        EXPECT_TRUE(vbRelease.released.load());
+        EXPECT_TRUE(vbRelease.throughHandler.load());
+        EXPECT_TRUE(ibRelease.released.load());
+        EXPECT_TRUE(ibRelease.throughHandler.load());
+
+        uint32_t const centerColor =
+                drawAndReadCenter(s, rt, vbih, rph, shader.getProgram(), kSize);
+        EXPECT_EQ(0xFFFFFFFFu, centerColor) << "async-uploaded white triangle did not render";
+    }
+};
+
+TEST_F(VulkanCopyEngineTest, ThreadPreferredBufferUploadRendersCorrectly) {
+    runBufferUploadRenderTest(Platform::AsynchronousMode::THREAD_PREFERRED);
+}
+
+TEST_F(VulkanCopyEngineTest, AmortizedBufferUploadRendersCorrectly) {
+    runBufferUploadRenderTest(Platform::AsynchronousMode::AMORTIZATION);
+}
+
+TEST_F(VulkanCopyEngineTest, CancelBeforeAndAfterEnqueueAndJobTagRouting) {
+    // 1. Pre-cancel (between *AsyncS and *AsyncR) across both BUFFER_JOB_TAG and TEXTURE_JOB_TAG.
+    {
+        Session s;
+        if (!initSession(s, Platform::AsynchronousMode::THREAD_PREFERRED)) {
+            GTEST_SKIP() << "Vulkan async mode unavailable.";
+        }
+
+        Cleanup cleanup(*s.api);
+        IndexBufferHandle ibh = cleanup.add(
+                s.api->createIndexBuffer(ElementType::UINT, 3, BufferUsage::STATIC));
+        BufferObjectHandle boh = cleanup.add(s.api->createBufferObject(
+                sizeof(float2) * 3, BufferObjectBinding::VERTEX, BufferUsage::STATIC));
+        TextureHandle th = cleanup.add(s.api->createTexture(SamplerType::SAMPLER_2D, 1,
+                TextureFormat::RGBA8, 1, 2, 2, 1, TextureUsage::DEFAULT));
+        s.flushAndExecute();
+
+        MarkingHandler handler;
+        std::vector<uint8_t> data(64, 0xCC);
+        PendingUploads uploads;
+        uploads.issue(*s.api, ibh, boh, th, &handler, data.data());
+
+        // InvalidAsyncCallId must return false without asserting.
+        EXPECT_FALSE(s.api->cancelAsyncJob(InvalidAsyncCallId));
+
+        // Cancel before execute(): tests JOB_TAG routing and VulkanCopyEngine rollback.
+        for (AsyncCallId const id : uploads.ids) {
+            EXPECT_TRUE(s.api->cancelAsyncJob(id));
+            EXPECT_FALSE(s.api->cancelAsyncJob(id));
+        }
+
+        s.flushAndWait();
+        EXPECT_TRUE(uploads.indexDone.fired);
+        EXPECT_EQ(uploads.indexDone.status, AsyncCallStatus::CANCELED);
+        EXPECT_TRUE(uploads.bufferDone.fired);
+        EXPECT_EQ(uploads.bufferDone.status, AsyncCallStatus::CANCELED);
+        EXPECT_TRUE(uploads.imageDone.fired);
+        EXPECT_EQ(uploads.imageDone.status, AsyncCallStatus::CANCELED);
+        EXPECT_TRUE(uploads.indexRelease.released.load());
+        EXPECT_TRUE(uploads.indexRelease.throughHandler.load());
+        EXPECT_TRUE(uploads.bufferRelease.released.load());
+        EXPECT_TRUE(uploads.bufferRelease.throughHandler.load());
+        EXPECT_TRUE(uploads.imageRelease.released.load());
+        EXPECT_TRUE(uploads.imageRelease.throughHandler.load());
+    }
+
+    // 2. Cancel after *AsyncR has enqueued into VulkanCopyEngine (deterministic under AMORTIZATION).
+    {
+        Session s;
+        if (!initSession(s, Platform::AsynchronousMode::AMORTIZATION)) {
+            GTEST_SKIP() << "Vulkan async mode unavailable.";
+        }
+
+        constexpr uint32_t kSize = 16;
+        Cleanup cleanup(*s.api);
+        Shader shader = SharedShaders::makeShader(*s.api, cleanup,
+                ShaderRequest{
+                    .mVertexType = VertexShaderType::Noop,
+                    .mFragmentType = FragmentShaderType::White,
+                    .mUniformType = ShaderUniformType::None,
+                });
+        TextureHandle colorTex = cleanup.add(s.api->createTexture(SamplerType::SAMPLER_2D, 1,
+                TextureFormat::RGBA8, 1, kSize, kSize, 1,
+                TextureUsage::COLOR_ATTACHMENT | TextureUsage::BLIT_SRC | TextureUsage::SAMPLEABLE));
+        RenderTargetHandle rt = cleanup.add(s.api->createRenderTarget(TargetBufferFlags::COLOR,
+                kSize, kSize, 1, 0, { { colorTex } }, {}, {}));
+
+        AttributeArray attributes = { Attribute{
+            .offset = 0,
+            .stride = sizeof(float2),
+            .buffer = 0,
+            .type = ElementType::FLOAT2,
+            .flags = 0,
+        } };
+        VertexBufferInfoHandle vbih = cleanup.add(s.api->createVertexBufferInfo(1, 1, attributes));
+        VertexBufferHandle vbh = cleanup.add(s.api->createVertexBuffer(3, vbih));
+        BufferObjectHandle boh = cleanup.add(s.api->createBufferObject(sizeof(float2) * 3,
+                BufferObjectBinding::VERTEX, BufferUsage::STATIC));
+        IndexBufferHandle ibh = cleanup.add(s.api->createIndexBuffer(
+                ElementType::UINT, 3, BufferUsage::STATIC));
+        s.api->setVertexBufferObject(vbh, 0, boh);
+        RenderPrimitiveHandle rph = cleanup.add(
+                s.api->createRenderPrimitive(vbh, ibh, PrimitiveType::TRIANGLES));
+
+        // Seed valid fullscreen white triangle synchronously.
+        s.api->updateBufferObject(boh,
+                makeVerticesDesc({ -1.0f, -1.0f }, { 3.0f, -1.0f }, { -1.0f, 3.0f }), 0);
+        s.api->updateIndexBuffer(ibh, makeIndicesDesc(0, 1, 2), 0);
+        s.flushAndExecute();
+
+        // Enqueue an async update that would degenerate the triangle, then cancel it while queued.
+        MarkingHandler handler;
+        ReleaseRecord canceledRelease;
+        AsyncCallResult canceledResult;
+        AsyncCallId const id = s.api->updateBufferObjectAsync(boh,
+                makeVerticesDesc({ 0.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, 0.0f },
+                        &handler, &canceledRelease),
+                0, nullptr, recordCallback, &canceledResult);
+        s.flushAndExecute();
+
+        EXPECT_TRUE(s.api->cancelAsyncJob(id));
+        s.api->tick();
+        s.flushAndWait();
+
+        EXPECT_TRUE(canceledResult.fired);
+        EXPECT_EQ(canceledResult.status, AsyncCallStatus::CANCELED);
+        EXPECT_TRUE(canceledRelease.released.load());
+        EXPECT_TRUE(canceledRelease.throughHandler.load());
+
+        // The canceled upload must NOT have recorded a GPU copy over the original white triangle.
+        uint32_t const centerColor =
+                drawAndReadCenter(s, rt, vbih, rph, shader.getProgram(), kSize);
+        EXPECT_EQ(0xFFFFFFFFu, centerColor) << "canceled upload overwrote buffer data";
+    }
+}
+
+TEST_F(VulkanCopyEngineTest, ZeroSizeUploadAndDestroyAfterAsyncUpload) {
+    Session s;
+    if (!initSession(s, Platform::AsynchronousMode::THREAD_PREFERRED)) {
+        GTEST_SKIP() << "Vulkan async mode unavailable.";
+    }
+
+    BufferObjectHandle boh = s.api->createBufferObject(
+            256, BufferObjectBinding::VERTEX, BufferUsage::STATIC);
+    IndexBufferHandle ibh = s.api->createIndexBuffer(
+            ElementType::UINT, 16, BufferUsage::STATIC);
+
+    // Zero-size normal upload and zero-size pre-canceled upload.
+    MarkingHandler handler;
+    ReleaseRecord zeroRelease1;
+    ReleaseRecord zeroRelease2;
+    AsyncCallResult zeroResult1;
+    AsyncCallResult zeroResult2;
+
+    s.api->updateBufferObjectAsync(boh,
+            BufferDescriptor(nullptr, 0, &handler, recordRelease, &zeroRelease1),
+            0, nullptr, recordCallback, &zeroResult1);
+    AsyncCallId const canceledZeroId = s.api->updateIndexBufferAsync(ibh,
+            BufferDescriptor(nullptr, 0, &handler, recordRelease, &zeroRelease2),
+            0, nullptr, recordCallback, &zeroResult2);
+    EXPECT_TRUE(s.api->cancelAsyncJob(canceledZeroId));
+
+    // Real uploads immediately followed by handle destruction (Safety Invariant #1).
+    AsyncCallResult boResult;
+    AsyncCallResult ibResult;
+    s.api->updateBufferObjectAsync(boh,
+            makeVerticesDesc({ -1.0f, -1.0f }, { 3.0f, -1.0f }, { -1.0f, 3.0f }),
+            0, nullptr, recordCallback, &boResult);
+    s.api->updateIndexBufferAsync(ibh, makeIndicesDesc(0, 1, 2),
+            0, nullptr, recordCallback, &ibResult);
+
+    s.api->destroyBufferObject(boh);
+    s.api->destroyIndexBuffer(ibh);
+
+    s.flushAndWait();
+
+    EXPECT_TRUE(zeroResult1.fired);
+    EXPECT_EQ(zeroResult1.status, AsyncCallStatus::COMPLETED);
+    EXPECT_TRUE(zeroRelease1.released.load());
+    EXPECT_TRUE(zeroRelease1.throughHandler.load());
+
+    EXPECT_TRUE(zeroResult2.fired);
+    EXPECT_EQ(zeroResult2.status, AsyncCallStatus::CANCELED);
+    EXPECT_TRUE(zeroRelease2.released.load());
+    EXPECT_TRUE(zeroRelease2.throughHandler.load());
+
+    EXPECT_TRUE(boResult.fired);
+    EXPECT_EQ(boResult.status, AsyncCallStatus::COMPLETED);
+    EXPECT_TRUE(ibResult.fired);
+    EXPECT_EQ(ibResult.status, AsyncCallStatus::COMPLETED);
+}
+
+TEST_F(VulkanCopyEngineTest, OverlappingUploadsFifoOrderAndConcurrentBurst) {
+    Session s;
+    if (!initSession(s, Platform::AsynchronousMode::THREAD_PREFERRED)) {
+        GTEST_SKIP() << "Vulkan async mode unavailable.";
+    }
+
+    constexpr uint32_t kSize = 16;
+    Cleanup cleanup(*s.api);
+    Shader shader = SharedShaders::makeShader(*s.api, cleanup,
+            ShaderRequest{
+                .mVertexType = VertexShaderType::Noop,
+                .mFragmentType = FragmentShaderType::White,
+                .mUniformType = ShaderUniformType::None,
+            });
+    TextureHandle colorTex = cleanup.add(s.api->createTexture(SamplerType::SAMPLER_2D, 1,
+            TextureFormat::RGBA8, 1, kSize, kSize, 1,
+            TextureUsage::COLOR_ATTACHMENT | TextureUsage::BLIT_SRC | TextureUsage::SAMPLEABLE));
+    RenderTargetHandle rt = cleanup.add(s.api->createRenderTarget(TargetBufferFlags::COLOR,
+            kSize, kSize, 1, 0, { { colorTex } }, {}, {}));
+
+    AttributeArray attributes = { Attribute{
+        .offset = 0,
+        .stride = sizeof(float2),
+        .buffer = 0,
+        .type = ElementType::FLOAT2,
+        .flags = 0,
+    } };
+    VertexBufferInfoHandle vbih = cleanup.add(s.api->createVertexBufferInfo(1, 1, attributes));
+    VertexBufferHandle vbh = cleanup.add(s.api->createVertexBuffer(3, vbih));
+    BufferObjectHandle boh = cleanup.add(s.api->createBufferObject(sizeof(float2) * 3,
+            BufferObjectBinding::VERTEX, BufferUsage::STATIC));
+    IndexBufferHandle ibh = cleanup.add(s.api->createIndexBuffer(
+            ElementType::UINT, 3, BufferUsage::STATIC));
+    s.api->setVertexBufferObject(vbh, 0, boh);
+    RenderPrimitiveHandle rph = cleanup.add(
+            s.api->createRenderPrimitive(vbh, ibh, PrimitiveType::TRIANGLES));
+
+    // Two overlapping async uploads to the same vertex buffer: FIFO retirement must ensure the
+    // second (fullscreen white triangle) overwrites the first (degenerate off-screen triangle).
+    AsyncCallResult r1, r2, rIdx;
+    s.api->updateIndexBufferAsync(ibh, makeIndicesDesc(0, 1, 2), 0, nullptr, recordCallback, &rIdx);
+    s.api->updateBufferObjectAsync(boh,
+            makeVerticesDesc({ 0.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, 0.0f }),
+            0, nullptr, recordCallback, &r1);
+    s.api->updateBufferObjectAsync(boh,
+            makeVerticesDesc({ -1.0f, -1.0f }, { 3.0f, -1.0f }, { -1.0f, 3.0f }),
+            0, nullptr, recordCallback, &r2);
+
+    // Concurrent burst including small non-power-of-two sizes and a >1 MiB large staging upload.
+    constexpr uint32_t kLargeBytes = 1536 * 1024;
+    BufferObjectHandle burstBo = cleanup.add(s.api->createBufferObject(
+            kLargeBytes, BufferObjectBinding::VERTEX, BufferUsage::STATIC));
+    constexpr int kBurstCount = 32;
+    std::vector<AsyncCallResult> burstResults(kBurstCount);
+    for (int i = 0; i < kBurstCount; ++i) {
+        size_t const sz = (i == kBurstCount / 2) ? kLargeBytes : size_t(12 * (i + 1));
+        void* buf = std::malloc(sz);
+        std::memset(buf, i & 0xFF, sz);
+        s.api->updateBufferObjectAsync(burstBo,
+                BufferDescriptor(buf, sz, [](void* p, size_t, void*) { std::free(p); }),
+                0, nullptr, recordCallback, &burstResults[i]);
+    }
+    s.flushAndExecute();
+
+    // finish() must drain ThreadWorker and record + submit all copies before returning.
+    s.flushAndWait();
+
+    EXPECT_TRUE(rIdx.fired && rIdx.status == AsyncCallStatus::COMPLETED);
+    EXPECT_TRUE(r1.fired && r1.status == AsyncCallStatus::COMPLETED);
+    EXPECT_TRUE(r2.fired && r2.status == AsyncCallStatus::COMPLETED);
+    for (int i = 0; i < kBurstCount; ++i) {
+        EXPECT_TRUE(burstResults[i].fired) << "burst index " << i;
+        EXPECT_EQ(burstResults[i].status, AsyncCallStatus::COMPLETED) << "burst index " << i;
+    }
+
+    uint32_t const centerColor =
+            drawAndReadCenter(s, rt, vbih, rph, shader.getProgram(), kSize);
+    EXPECT_EQ(0xFFFFFFFFu, centerColor) << "second FIFO upload did not win";
+
+    // Sync-after-async ordering: queue an async degenerate update, wait for worker, then issue a
+    // sync fullscreen update (or vice versa) and confirm the later sync update wins.
+    AsyncCallResult rAsync;
+    s.api->updateBufferObjectAsync(boh,
+            makeVerticesDesc({ -1.0f, -1.0f }, { 3.0f, -1.0f }, { -1.0f, 3.0f }),
+            0, nullptr, recordCallback, &rAsync);
+    s.flushAndExecute();
+    s.api->finish();
+    s.api->updateBufferObject(boh,
+            makeVerticesDesc({ 0.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, 0.0f }), 0);
+    s.flushAndWait();
+    EXPECT_TRUE(rAsync.fired && rAsync.status == AsyncCallStatus::COMPLETED);
+
+    uint32_t const afterSyncColor =
+            drawAndReadCenter(s, rt, vbih, rph, shader.getProgram(), kSize);
+    EXPECT_EQ(0xFFFF0000u, afterSyncColor) << "sync update after async upload did not win (expected blue clear)";
+}
+
 } // namespace test

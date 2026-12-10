@@ -68,11 +68,27 @@ public:
         return mGpuBuffer->allocationInfo.pMappedData != nullptr;
     }
 
+    // Tracks pending asynchronous uploads (backend thread only) so synchronous UMA updates do not
+    // bypass staging and overwrite memory ahead of a queued async copy.
+    void beginPendingAsyncUpload() noexcept {
+        ++mPendingAsyncUploads;
+    }
+
+    void endPendingAsyncUpload() noexcept {
+        assert_invariant(mPendingAsyncUploads > 0);
+        --mPendingAsyncUploads;
+    }
+
+    bool hasPendingAsyncUpload() const noexcept {
+        return mPendingAsyncUploads > 0;
+    }
+
 private:
     VulkanGpuBuffer const* mGpuBuffer;
     OnRecycle mOnRecycleFn;
 
     fvkutils::AgeSet mAges;
+    uint32_t mPendingAsyncUploads = 0;
 };
 
 }// namespace filament::backend

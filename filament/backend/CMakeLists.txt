@@ -217,6 +217,8 @@ if (FILAMENT_SUPPORTS_VULKAN)
             src/vulkan/VulkanConstants.h
             src/vulkan/VulkanContext.cpp
             src/vulkan/VulkanContext.h
+            src/vulkan/VulkanCopyEngine.cpp
+            src/vulkan/VulkanCopyEngine.h
             src/vulkan/VulkanDescriptorSetCache.cpp
             src/vulkan/VulkanDescriptorSetCache.h
             src/vulkan/VulkanDescriptorSetLayoutCache.cpp

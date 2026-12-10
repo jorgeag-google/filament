@@ -241,6 +241,26 @@ inline VulkanYcbcrConversionCache::Params getYcbcrConversionParams(const VulkanP
     };
 }
 
+// Phase 1 only: reserve the upper two bits of AsyncCallId to route job IDs between the buffer
+// JobQueue (VulkanCopyEngine) and the texture/legacy JobQueue (AmortizationWorker).
+// 00 catches untagged IDs in debug assertions; 11 never collides with InvalidAsyncCallId
+// (0xFFFFFFFFu). Both tags are removed in Phase 2 once a single JobQueue handles all updates.
+static constexpr AsyncCallId JOB_TAG_MASK    = 0xC0000000u;
+static constexpr AsyncCallId JOB_ID_MASK     = 0x3FFFFFFFu;
+static constexpr AsyncCallId BUFFER_JOB_TAG  = 0x40000000u; // Buffer JobQueue
+static constexpr AsyncCallId TEXTURE_JOB_TAG = 0x80000000u; // Texture JobQueue
+
+inline AsyncCallId tagJobId(AsyncCallId const rawId, AsyncCallId const tag) noexcept {
+    assert_invariant((rawId & JOB_TAG_MASK) == 0);
+    assert_invariant(tag == BUFFER_JOB_TAG || tag == TEXTURE_JOB_TAG);
+    return rawId | tag;
+}
+
+inline AsyncCallId untagJobId(AsyncCallId const taggedId, AsyncCallId const expectedTag) noexcept {
+    assert_invariant((taggedId & JOB_TAG_MASK) == expectedTag);
+    return taggedId & JOB_ID_MASK;
+}
+
 }// anonymous namespace
 
 Dispatcher VulkanDriver::getDispatcher() const noexcept {
@@ -305,12 +325,29 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
 
     if (mAsynchronousMode != AsynchronousMode::NONE) {
         mJobQueue = JobQueue::create();
-        // In Phase 1, always use AmortizationWorker for Vulkan, until Phase 2 is implemented, even
-        // when the requested mode is THREAD_PREFERRED. Vulkan's single-threaded backend and
-        // explicit synchronization model make the ThreadWorker hard to implement without
-        // significant infrastructure refactor (transfer queues, thread-safe VMA, etc), which will
-        // be done in Phase 2.
+        // Phase 1: texture updates and non-upload async jobs stay on AmortizationWorker on the
+        // backend thread until Phase 2 migrates update3DImageAsync onto VulkanCopyEngine.
         mJobWorker = AmortizationWorker::create(mJobQueue, driverConfig.asynchronousFrameBudget);
+
+        // Phase 1: buffer updates go through VulkanCopyEngine. Both THREAD_PREFERRED and
+        // AMORTIZATION execute the exact same staged upload flow, differing only in whether
+        // mBufferJobWorker runs on a background thread or inside endFrame/skipFrame's time slice.
+        mBufferJobQueue = JobQueue::create();
+        bool const useThreadWorker =
+                (mAsynchronousMode == AsynchronousMode::THREAD_PREFERRED) && UTILS_HAS_THREADING;
+        if (useThreadWorker) {
+            ThreadWorker::Config threadWorkerConfig{
+                .name = "FVK::CopyWorker",
+                .priority = utils::JobSystem::Priority::NORMAL,
+            };
+            mBufferJobWorker =
+                    ThreadWorker::create(mBufferJobQueue, std::move(threadWorkerConfig));
+        } else {
+            mBufferJobWorker = AmortizationWorker::create(
+                    mBufferJobQueue, driverConfig.asynchronousFrameBudget);
+        }
+        mCopyEngine = std::make_unique<VulkanCopyEngine>(*this, mAllocator, mStagePool, mCommands,
+                mBufferJobQueue.get(), mBufferJobWorker.get());
     }
 
     mContext.getDebugUtils().init(mPlatform->getInstance(), mPlatform->getDevice(),
@@ -400,6 +437,9 @@ void VulkanDriver::terminate() {
     if (getJobWorker()) {
         getJobWorker()->terminate();
     }
+    if (mCopyEngine) {
+        mCopyEngine->terminate();
+    }
 
     // Flush and wait here to make sure all queued commands are executed and resources that are tied
     // to those commands are no longer referenced.
@@ -474,6 +514,9 @@ void VulkanDriver::terminate() {
 }
 
 void VulkanDriver::tick(int) {
+    if (mCopyEngine) {
+        mCopyEngine->flushPending(isInRenderPass());
+    }
     mCommands.updateFences();
 
     // Destroy the resources of the readbacks that completed on the readPixels thread.
@@ -546,6 +589,12 @@ void VulkanDriver::endFrame(uint32_t frameId) {
     if (getJobWorker()) {
         getJobWorker()->processFrame();
     }
+    if (mBufferJobWorker) {
+        mBufferJobWorker->processFrame();
+    }
+    if (mCopyEngine) {
+        mCopyEngine->flushPending(isInRenderPass());
+    }
 }
 
 void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
@@ -554,8 +603,13 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
 
     // Run amortized async jobs before flushing and reclaiming so any commands or staging
     // allocations they record are submitted below and any async dec() jobs are reclaimed.
-    if (none(flags & SkipFrameFlags::DEFER_ASYNC_WORK) && getJobWorker()) {
-        getJobWorker()->processFrame();
+    if (none(flags & SkipFrameFlags::DEFER_ASYNC_WORK)) {
+        if (getJobWorker()) {
+            getJobWorker()->processFrame();
+        }
+        if (mBufferJobWorker) {
+            mBufferJobWorker->processFrame();
+        }
     }
 
     // Submit any pending transfer or transition commands recorded outside a frame.
@@ -687,6 +741,9 @@ void VulkanDriver::finish(int dummy) {
     if (getJobWorker()) {
         getJobWorker()->drain();
     }
+    if (mBufferJobWorker) {
+        mBufferJobWorker->drain();
+    }
 
     endCommandRecording();
 
@@ -785,15 +842,9 @@ void VulkanDriver::destroyVertexBuffer(Handle<HwVertexBuffer> vbh) {
     }
     FVK_SYSTRACE_SCOPE();
     auto vb = resource_ptr<VulkanVertexBuffer>::cast(&mResourceManager, vbh);
-    if (vb->asynchronous && getJobQueue()) {
-        // Route the `dec()` through the queue to preserve FIFO ordering with any pending async
-        // update for this handle.
-        getJobQueue()->push([vb = std::move(vb)]() mutable {
-            vb.dec();
-        });
-    } else {
-        vb.dec();
-    }
+    // Decrement directly on the backend thread; setVertexBufferObjectAsyncR runs synchronously on
+    // the backend thread so no worker job holds a non-atomic resource_ptr to `vb`.
+    vb.dec();
 }
 
 void VulkanDriver::createIndexBufferCommon(Handle<HwIndexBuffer> ibh, ElementType elementType,
@@ -834,15 +885,10 @@ void VulkanDriver::destroyIndexBuffer(Handle<HwIndexBuffer> ibh) {
     }
     FVK_SYSTRACE_SCOPE();
     auto ib = resource_ptr<VulkanIndexBuffer>::cast(&mResourceManager, ibh);
-    if (ib->asynchronous && getJobQueue()) {
-        // Route the `dec()` through the queue to preserve FIFO ordering with any pending async
-        // update for this handle.
-        getJobQueue()->push([ib = std::move(ib)]() mutable {
-            ib.dec();
-        });
-    } else {
-        ib.dec();
-    }
+    // Decrement directly on the backend thread rather than hopping through JobQueue (which would
+    // race non-atomic refcounts on ThreadWorker); VulkanCopyEngine::AsyncUpdateRequest and
+    // VulkanCommandBuffer keep in-flight buffers alive until GPU completion.
+    ib.dec();
 }
 
 void VulkanDriver::createBufferObjectCommon(Handle<HwBufferObject> boh, uint32_t byteCount,
@@ -883,15 +929,10 @@ void VulkanDriver::destroyBufferObject(Handle<HwBufferObject> boh) {
     }
     FVK_SYSTRACE_SCOPE();
     auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
-    if (bo->asynchronous && getJobQueue()) {
-        // Route the `dec()` through the queue to preserve FIFO ordering with any pending async
-        // update for this handle.
-        getJobQueue()->push([bo = std::move(bo)]() mutable {
-            bo.dec();
-        });
-    } else {
-        bo.dec();
-    }
+    // Decrement directly on the backend thread rather than hopping through JobQueue (which would
+    // race non-atomic refcounts on ThreadWorker); VulkanCopyEngine::AsyncUpdateRequest and
+    // VulkanCommandBuffer keep in-flight buffers alive until GPU completion.
+    bo.dec();
 }
 
 void VulkanDriver::createTextureCommon(Handle<HwTexture> th, SamplerType target, uint8_t levels,
@@ -1457,22 +1498,22 @@ Handle<HwTexture> VulkanDriver::importTextureAsyncS() noexcept {
 
 AsyncCallId VulkanDriver::update3DImageAsyncS() noexcept {
     assert_invariant(getJobQueue());
-    return getJobQueue()->issueJobId();
+    return tagJobId(getJobQueue()->issueJobId(), TEXTURE_JOB_TAG);
 }
 
 AsyncCallId VulkanDriver::setVertexBufferObjectAsyncS() noexcept {
     assert_invariant(getJobQueue());
-    return getJobQueue()->issueJobId();
+    return tagJobId(getJobQueue()->issueJobId(), TEXTURE_JOB_TAG);
 }
 
 AsyncCallId VulkanDriver::updateBufferObjectAsyncS() noexcept {
-    assert_invariant(getJobQueue());
-    return getJobQueue()->issueJobId();
+    assert_invariant(mBufferJobQueue);
+    return tagJobId(mBufferJobQueue->issueJobId(), BUFFER_JOB_TAG);
 }
 
 AsyncCallId VulkanDriver::updateIndexBufferAsyncS() noexcept {
-    assert_invariant(getJobQueue());
-    return getJobQueue()->issueJobId();
+    assert_invariant(mBufferJobQueue);
+    return tagJobId(mBufferJobQueue->issueJobId(), BUFFER_JOB_TAG);
 }
 
 Handle<HwRenderPrimitive> VulkanDriver::createRenderPrimitiveS() noexcept {
@@ -1535,7 +1576,7 @@ MemoryMappedBufferHandle VulkanDriver::mapBufferS() noexcept {
 
 AsyncCallId VulkanDriver::queueCommandAsyncS() noexcept {
     assert_invariant(getJobQueue());
-    return getJobQueue()->issueJobId();
+    return tagJobId(getJobQueue()->issueJobId(), TEXTURE_JOB_TAG);
 }
 
 void VulkanDriver::unmapBuffer(MemoryMappedBufferHandle mmbh) {
@@ -2089,9 +2130,10 @@ void VulkanDriver::setVertexBufferObjectAsyncR(AsyncCallId jobId, Handle<HwVerte
         uint32_t index, Handle<HwBufferObject> boh, CallbackHandler* handler,
         AsyncCallback const callback, void* user) {
     assert_invariant(getJobQueue());
+    AsyncCallId const rawJobId = untagJobId(jobId, TEXTURE_JOB_TAG);
 
     // No GPU work, only buffer handles to set, which the draws read.
-    runAsyncCallNow(getJobQueue(), jobId, handler, callback, user,
+    runAsyncCallNow(getJobQueue(), rawJobId, handler, callback, user,
             [&] { setVertexBufferObject(vbh, index, boh); });
 }
 
@@ -2106,6 +2148,9 @@ void VulkanDriver::updateIndexBufferCommon(resource_ptr<VulkanIndexBuffer> ib,
 
 void VulkanDriver::updateIndexBuffer(Handle<HwIndexBuffer> ibh, BufferDescriptor&& p,
         uint32_t byteOffset) {
+    if (mCopyEngine) {
+        mCopyEngine->flushPending(isInRenderPass());
+    }
     auto ib = resource_ptr<VulkanIndexBuffer>::cast(&mResourceManager, ibh);
     updateIndexBufferCommon(ib, std::move(p), byteOffset);
 }
@@ -2113,21 +2158,11 @@ void VulkanDriver::updateIndexBuffer(Handle<HwIndexBuffer> ibh, BufferDescriptor
 void VulkanDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuffer> ibh,
         BufferDescriptor&& p, uint32_t byteOffset, CallbackHandler* handler,
         AsyncCallback const callback, void* user) {
-    assert_invariant(getJobQueue());
-
-    // We cannot pass a resource handle into the lambda because the `cast` method has a strict
-    // precondition, which is "the handle must not have been marked as destroyed". If an app
-    // destroys a resource on the backend thread while an asynchronous update job for the same
-    // resource is still pending in the queue, the `cast` call inside the lambda will crash. So we
-    // pass a resource_ptr instead, which is ref-counted.
-    auto ib = promoteToAsync(resource_ptr<VulkanIndexBuffer>::cast(&mResourceManager, ibh));
-
-    getJobQueue()->push([this, ib, byteOffset,
-            bufferRelease = AsyncBufferRelease(this, std::move(p)),
-            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
-        updateIndexBufferCommon(ib, bufferRelease.detach(), byteOffset);
-        completion.schedule(AsyncCallStatus::COMPLETED);
-    }, jobId);
+    assert_invariant(mCopyEngine);
+    AsyncCallId const rawJobId = untagJobId(jobId, BUFFER_JOB_TAG);
+    auto ib = resource_ptr<VulkanIndexBuffer>::cast(&mResourceManager, ibh);
+    mCopyEngine->uploadBufferAsync(rawJobId, ib, ib->getBufferProxy(), std::move(p), byteOffset,
+            handler, callback, user);
 }
 
 void VulkanDriver::updateBufferObjectCommon(resource_ptr<VulkanBufferObject> bo,
@@ -2142,6 +2177,9 @@ void VulkanDriver::updateBufferObjectCommon(resource_ptr<VulkanBufferObject> bo,
 
 void VulkanDriver::updateBufferObject(Handle<HwBufferObject> boh, BufferDescriptor&& bd,
         uint32_t byteOffset) {
+    if (mCopyEngine) {
+        mCopyEngine->flushPending(isInRenderPass());
+    }
     auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
     updateBufferObjectCommon(bo, std::move(bd), byteOffset);
 }
@@ -2149,25 +2187,18 @@ void VulkanDriver::updateBufferObject(Handle<HwBufferObject> boh, BufferDescript
 void VulkanDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferObject> boh,
         BufferDescriptor&& bd, uint32_t byteOffset, CallbackHandler* handler,
         AsyncCallback const callback, void* user) {
-    assert_invariant(getJobQueue());
-
-    // We cannot pass a resource handle into the lambda because the `cast` method has a strict
-    // precondition, which is "the handle must not have been marked as destroyed". If an app
-    // destroys a resource on the backend thread while an asynchronous update job for the same
-    // resource is still pending in the queue, the `cast` call inside the lambda will crash. So we
-    // pass a resource_ptr instead, which is ref-counted.
-    auto bo = promoteToAsync(resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh));
-
-    getJobQueue()->push([this, bo, byteOffset,
-            bufferRelease = AsyncBufferRelease(this, std::move(bd)),
-            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
-        updateBufferObjectCommon(bo, bufferRelease.detach(), byteOffset);
-        completion.schedule(AsyncCallStatus::COMPLETED);
-    }, jobId);
+    assert_invariant(mCopyEngine);
+    AsyncCallId const rawJobId = untagJobId(jobId, BUFFER_JOB_TAG);
+    auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
+    mCopyEngine->uploadBufferAsync(rawJobId, bo, bo->getBufferProxy(), std::move(bd), byteOffset,
+            handler, callback, user);
 }
 
 void VulkanDriver::updateBufferObjectUnsynchronized(Handle<HwBufferObject> boh,
         BufferDescriptor&& bd, uint32_t byteOffset) {
+    if (mCopyEngine) {
+        mCopyEngine->flushPending(isInRenderPass());
+    }
     auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
     // TODO: implement unsynchronized version
     // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
@@ -2207,6 +2238,7 @@ void VulkanDriver::update3DImageAsyncR(AsyncCallId jobId, Handle<HwTexture> th,
         uint32_t height, uint32_t depth, PixelBufferDescriptor&& data, CallbackHandler* handler,
         AsyncCallback const callback, void* user) {
     assert_invariant(getJobQueue());
+    AsyncCallId const rawJobId = untagJobId(jobId, TEXTURE_JOB_TAG);
 
     // We cannot pass a resource handle into the lambda because the `cast` method has a strict
     // precondition, which is "the handle must not have been marked as destroyed". If an app
@@ -2221,7 +2253,7 @@ void VulkanDriver::update3DImageAsyncR(AsyncCallId jobId, Handle<HwTexture> th,
         update3DImageCommon(t, level, xoffset, yoffset, zoffset, width, height, depth,
                 bufferRelease.detach());
         completion.schedule(AsyncCallStatus::COMPLETED);
-    }, jobId);
+    }, rawJobId);
 }
 
 void VulkanDriver::setupExternalImage2(Platform::ExternalImageHandleRef image) {
@@ -2330,6 +2362,10 @@ void VulkanDriver::compilePrograms(CompilerPriorityQueue priority,
 
 void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassParams& params) {
     FVK_SYSTRACE_SCOPE();
+
+    if (mCopyEngine) {
+        mCopyEngine->flushPending(/* inRenderPass = */ false);
+    }
 
     auto rt = resource_ptr<VulkanRenderTarget>::cast(&mResourceManager, rth);
 
@@ -3200,18 +3236,32 @@ void VulkanDriver::endTimerQuery(Handle<HwTimerQuery> tqh) {
 void VulkanDriver::queueCommandAsyncR(AsyncCallId jobId, utils::Invocable<void()>&& command,
         CallbackHandler* handler, AsyncCallback const callback, void* user) {
     assert_invariant(getJobQueue());
+    AsyncCallId const rawJobId = untagJobId(jobId, TEXTURE_JOB_TAG);
     getJobQueue()->push([command = std::move(command),
             completion = AsyncCompletion(this, handler, callback, user)]() mutable {
         if (command) {
             command();
         }
         completion.schedule(AsyncCallStatus::COMPLETED);
-    }, jobId);
+    }, rawJobId);
 }
 
 bool VulkanDriver::cancelAsyncJob(AsyncCallId jobId) {
-    assert_invariant(getJobQueue());
-    return getJobQueue()->cancel(jobId);
+    if (jobId == InvalidAsyncCallId) {
+        return false;
+    }
+    AsyncCallId const tag = jobId & JOB_TAG_MASK;
+    AsyncCallId const rawJobId = jobId & JOB_ID_MASK;
+    if (tag == BUFFER_JOB_TAG) {
+        assert_invariant(mBufferJobQueue);
+        return mBufferJobQueue->cancel(rawJobId);
+    }
+    if (tag == TEXTURE_JOB_TAG) {
+        assert_invariant(getJobQueue());
+        return getJobQueue()->cancel(rawJobId);
+    }
+    assert_invariant(false && "Untagged AsyncCallId passed to cancelAsyncJob");
+    return false;
 }
 
 void VulkanDriver::debugCommandBegin(CommandStream* cmds, bool synchronous, const char* methodName) noexcept {
@@ -3243,6 +3293,9 @@ void VulkanDriver::resetState(int) {
 }
 
 void VulkanDriver::endCommandRecording() {
+    if (mCopyEngine) {
+        mCopyEngine->flushPending(isInRenderPass());
+    }
     mCommands.flush();
     invalidateBoundState();
 }
