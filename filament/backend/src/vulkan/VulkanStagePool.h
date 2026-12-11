@@ -34,6 +34,7 @@
 
 namespace test {
 struct SkipFrameTestPeer;
+struct VulkanAsyncWorkerTestPeer;
 } // namespace test
 
 namespace filament::backend {
@@ -229,6 +230,9 @@ public:
     fvkmemory::resource_ptr<VulkanStage::Segment> acquireStage(size_t requestedBytes,
             uint32_t alignment = 0);
 
+    // Flushes host writes to a stage segment acquired from this pool using this pool's allocator.
+    void flush(VulkanStage::Segment const& segment, VkDeviceSize numBytes) const noexcept;
+
     // Returns an image that can be used as the source of vkCmdBlitImage. The image is in the
     // TRANSFER_SRC layout when returned, and callers must leave it in that layout once done.
     // If the device supports VK_FORMAT_FEATURE_BLIT_SRC_BIT for the format with linear tiling,
@@ -255,6 +259,7 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::VulkanAsyncWorkerTestPeer;
     VmaAllocator mAllocator;
     fvkmemory::ResourceManager* mResManager;
     VulkanCommands* mCommands;

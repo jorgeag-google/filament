@@ -45,6 +45,7 @@
 
 #include "DriverBase.h"
 #include "JobQueue.h"
+#include "VulkanAsyncWorker.h"
 #include "private/backend/Driver.h"
 
 #include <utils/FixedCapacityVector.h>
@@ -53,6 +54,7 @@
 
 namespace test {
 struct SkipFrameTestPeer;
+struct VulkanAsyncWorkerTestPeer;
 } // namespace test
 
 namespace filament::backend {
@@ -70,6 +72,7 @@ public:
 
 private:
     friend struct ::test::SkipFrameTestPeer;
+    friend struct ::test::VulkanAsyncWorkerTestPeer;
     template<typename D>
     using resource_ptr = fvkmemory::resource_ptr<D>;
 
@@ -133,8 +136,12 @@ private:
             resource_ptr<VulkanBufferObject> bo);
     void updateIndexBufferCommon(resource_ptr<VulkanIndexBuffer> ib, BufferDescriptor&& p,
             uint32_t byteOffset);
+    void updateIndexBufferWithStaging(VulkanIndexBuffer* ib, BufferDescriptor&& p,
+            uint32_t byteOffset, VulkanCommandBuffer& commands, VulkanStagePool& stagePool);
     void updateBufferObjectCommon(resource_ptr<VulkanBufferObject> bo, BufferDescriptor&& bd,
             uint32_t byteOffset);
+    void updateBufferObjectWithStaging(VulkanBufferObject* bo, BufferDescriptor&& bd,
+            uint32_t byteOffset, VulkanCommandBuffer& commands, VulkanStagePool& stagePool);
     void update3DImageCommon(resource_ptr<VulkanTexture> texture, uint32_t level, uint32_t xoffset,
             uint32_t yoffset, uint32_t zoffset, uint32_t width, uint32_t height, uint32_t depth,
             PixelBufferDescriptor&& data);
@@ -247,6 +254,8 @@ private:
 
     JobQueue::Ptr mJobQueue;
     JobWorker::Ptr mJobWorker;
+
+    VulkanAsyncWorker mAsyncWorker;
 
     // setAcquiredImage is a DECL_DRIVER_API_SYNCHRONOUS_N which means we don't necessarily have the
     // data to process it at call time. So we store it and process it during updateStreams.

@@ -132,6 +132,11 @@ fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::acquireStage(size
     return pSegment;
 }
 
+void VulkanStagePool::flush(VulkanStage::Segment const& segment,
+        VkDeviceSize numBytes) const noexcept {
+    vmaFlushAllocation(mAllocator, segment.memory(), segment.offset(), numBytes);
+}
+
 fvkmemory::resource_ptr<VulkanStage::Segment> VulkanStagePool::acquireLargeStage(
         uint32_t numBytes) {
     assert_invariant(numBytes > STAGE_SIZE);

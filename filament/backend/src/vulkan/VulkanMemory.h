@@ -63,6 +63,10 @@ struct VulkanGpuBuffer {
     VulkanBufferBinding binding = VulkanBufferBinding::UNKNOWN;
 };
 
+// Creates a single-threaded (externally synchronized) VmaAllocator for the given Vulkan device.
+VmaAllocator createVmaAllocator(VkInstance instance, VkPhysicalDevice physicalDevice,
+        VkDevice device);
+
 } // namespace filament::backend
 
 #endif // TNT_FILAMENT_BACKEND_VULKANMEMORY_H

@@ -90,19 +90,38 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
     // Keep track of the VulkanBuffer usage
     cmdbuf.acquire(mBuffer);
 
-    // Note: this should be stored within the command buffer before going out of
-    // scope, so that the command buffer can manage its lifecycle.
-    fvkmemory::resource_ptr<VulkanStage::Segment> stage = mStagePool.acquireStage(numBytes);
-    assert_invariant(stage->memory());
-    cmdbuf.acquire(stage);
-    memcpy(stage->mapping(), cpuData, numBytes);
-    vmaFlushAllocation(mAllocator, stage->memory(), stage->offset(), numBytes);
-
     // This means that we're recording a write into a command buffer that has already used this
     // buffer, so it needs to add a barrier (to protect the write from writing over a read).
     // Note that a previous use may also be a staging copy; the barrier is then redundant but
     // harmless, since the copy is already ordered before this one by the barrier issued after it.
     bool const issueBarrier = mBuffer->getAges().contains(cmdbuf.age());
+
+    recordStagingCopy(cmdbuf, mStagePool, cpuData, byteOffset, numBytes, issueBarrier);
+
+    // The copy executes when `commands` executes. Until then, a later loadFromCpu() must not
+    // memcpy into this buffer, or this pending copy would overwrite the newer data.
+    mBuffer->markInFlight(ageCounter, cmdbuf.age());
+
+    return &cmdbuf;
+}
+
+void VulkanBufferProxy::loadFromCpuWithStaging(VulkanCommandBuffer& cmdbuf,
+        VulkanStagePool& stagePool, const void* cpuData, uint32_t byteOffset, uint32_t numBytes) {
+    UTILS_UNUSED_IN_RELEASE uint32_t const capacity = mBuffer->getGpuBuffer()->numBytes;
+    assert_invariant(numBytes <= capacity && byteOffset <= capacity - numBytes);
+
+    recordStagingCopy(cmdbuf, stagePool, cpuData, byteOffset, numBytes, /* issueBarrier = */ false);
+}
+
+void VulkanBufferProxy::recordStagingCopy(VulkanCommandBuffer& cmdbuf, VulkanStagePool& stagePool,
+        const void* cpuData, uint32_t byteOffset, uint32_t numBytes, bool issueBarrier) {
+    // Note: this should be stored within the command buffer before going out of
+    // scope, so that the command buffer can manage its lifecycle.
+    fvkmemory::resource_ptr<VulkanStage::Segment> stage = stagePool.acquireStage(numBytes);
+    assert_invariant(stage->memory());
+    cmdbuf.acquire(stage);
+    memcpy(stage->mapping(), cpuData, numBytes);
+    stagePool.flush(*stage.get(), numBytes);
 
     // If there was a previous read, then we need to make sure the following write is properly
     // synced with the previous read.
@@ -143,10 +162,6 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
     };
     vkCmdCopyBuffer(cmdbuf.buffer(), stage->buffer(), getVkBuffer(), 1, &region);
 
-    // The copy executes when `commands` executes. Until then, a later loadFromCpu() must not
-    // memcpy into this buffer, or this pending copy would overwrite the newer data.
-    mBuffer->markInFlight(ageCounter, cmdbuf.age());
-
     // Firstly, ensure that the copy finishes before the next draw call.
     // Secondly, in case the user decides to upload another chunk (without ever using the first one)
     // we need to ensure that this upload completes first (hence
@@ -180,8 +195,6 @@ VulkanCommandBuffer* VulkanBufferProxy::loadFromCpu(VulkanCommands& commands, co
 
     vkCmdPipelineBarrier(cmdbuf.buffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, dstStageMask, 0, 0,
             nullptr, 1, &barrier, 0, nullptr);
-
-    return &cmdbuf;
 }
 
 VkBuffer VulkanBufferProxy::getVkBuffer() const noexcept {

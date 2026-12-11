@@ -227,67 +227,6 @@ bool updateYUVStagingTexture(VulkanPlatform* platform, VulkanCommandBuffer& comm
     return true;
 }
 
-VmaAllocator createAllocator(VkInstance instance, VkPhysicalDevice physicalDevice,
-        VkDevice device) {
-    VmaAllocator allocator;
-    VmaVulkanFunctions const funcs {
-#if VMA_DYNAMIC_VULKAN_FUNCTIONS
-        .vkGetInstanceProcAddr = vkGetInstanceProcAddr,
-        .vkGetDeviceProcAddr = vkGetDeviceProcAddr,
-#else
-        .vkGetPhysicalDeviceProperties = vkGetPhysicalDeviceProperties,
-        .vkGetPhysicalDeviceMemoryProperties = vkGetPhysicalDeviceMemoryProperties,
-        .vkAllocateMemory = vkAllocateMemory,
-        .vkFreeMemory = vkFreeMemory,
-        .vkMapMemory = vkMapMemory,
-        .vkUnmapMemory = vkUnmapMemory,
-        .vkFlushMappedMemoryRanges = vkFlushMappedMemoryRanges,
-        .vkInvalidateMappedMemoryRanges = vkInvalidateMappedMemoryRanges,
-        .vkBindBufferMemory = vkBindBufferMemory,
-        .vkBindImageMemory = vkBindImageMemory,
-        .vkGetBufferMemoryRequirements = vkGetBufferMemoryRequirements,
-        .vkGetImageMemoryRequirements = vkGetImageMemoryRequirements,
-        .vkCreateBuffer = vkCreateBuffer,
-        .vkDestroyBuffer = vkDestroyBuffer,
-        .vkCreateImage = vkCreateImage,
-        .vkDestroyImage = vkDestroyImage,
-        .vkCmdCopyBuffer = vkCmdCopyBuffer,
-        // With vulkanApiVersion 1.1, VMA reads the core 1.1 functions from these *KHR slots.
-        .vkGetBufferMemoryRequirements2KHR = vkGetBufferMemoryRequirements2,
-        .vkGetImageMemoryRequirements2KHR = vkGetImageMemoryRequirements2,
-        .vkBindBufferMemory2KHR = vkBindBufferMemory2,
-        .vkBindImageMemory2KHR = vkBindImageMemory2,
-        .vkGetPhysicalDeviceMemoryProperties2KHR = vkGetPhysicalDeviceMemoryProperties2,
-        .vkGetPhysicalDeviceProperties2KHR = vkGetPhysicalDeviceProperties2,
-#endif
-    };
-
-    // Target Vulkan 1.1, Filament's minimum, so VMA honors the driver's dedicated allocation hints.
-    // Disabled on ARM for now: Mali only flags transient attachments, which are already dedicated,
-    // and on a Pixel 6 Pro the hints left 90-280 MB of unused VMA block space versus about 23 MB
-    // without them.
-    VkPhysicalDeviceProperties physicalDeviceProperties;
-    vkGetPhysicalDeviceProperties(physicalDevice, &physicalDeviceProperties);
-    bool const isARM = physicalDeviceProperties.vendorID == 0x13B5;
-    uint32_t const vmaApiVersion = isARM ? VK_API_VERSION_1_0
-                                         : VK_MAKE_API_VERSION(0, FVK_REQUIRED_VERSION_MAJOR,
-                                                   FVK_REQUIRED_VERSION_MINOR, 0);
-
-    VmaAllocatorCreateInfo const allocatorInfo{
-        // Disable the internal VMA synchronization because the backend is singled threaded.
-        // Improve CPU performance when using VMA functions. The backend will guarantee that all
-        // access to VMA is done in a thread safe way.
-        .flags = VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT,
-        .physicalDevice = physicalDevice,
-        .device = device,
-        .pVulkanFunctions = &funcs,
-        .instance = instance,
-        .vulkanApiVersion = vmaApiVersion,
-    };
-    vmaCreateAllocator(&allocatorInfo, &allocator);
-    return allocator;
-}
-
 #if FVK_ENABLED(FVK_DEBUG_VALIDATION)
 VKAPI_ATTR VkBool32 VKAPI_CALL debugReportCallback(VkDebugReportFlagsEXT flags,
         VkDebugReportObjectTypeEXT objectType, uint64_t object, size_t location,
@@ -359,7 +298,7 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
           // createDefaultRenderTarget() from being ordered with makeCurrent().
           mDefaultRenderTarget(
                   fvkmemory::resource_ptr<VulkanRenderTarget>::construct(&mResourceManager)),
-          mAllocator(createAllocator(mPlatform->getInstance(), mPlatform->getPhysicalDevice(),
+          mAllocator(createVmaAllocator(mPlatform->getInstance(), mPlatform->getPhysicalDevice(),
                   mPlatform->getDevice())),
           mContext(context),
           mSemaphoreManager(mPlatform->getDevice(), &mResourceManager),
@@ -396,7 +335,16 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
                           : false),
           mStereoscopicType(driverConfig.stereoscopicType),
           mStereoscopicEyeCount(driverConfig.stereoscopicEyeCount),
-          mAsynchronousMode(driverConfig.asynchronousMode) {
+          mAsynchronousMode(driverConfig.asynchronousMode),
+          mAsyncWorker(platform, context, driverConfig.asynchronousMode,
+                  (driverConfig.featureFlagManager
+                                  ? driverConfig.featureFlagManager->features.backend
+                                            .disable_handle_use_after_free_check
+                                  : false),
+                  (driverConfig.featureFlagManager
+                                  ? driverConfig.featureFlagManager->features.backend
+                                            .disable_heap_handle_tags
+                                  : false)) {
 
     if (mAsynchronousMode != AsynchronousMode::NONE) {
         mJobQueue = JobQueue::create();
@@ -488,6 +436,10 @@ utils::FixedCapacityVector<ShaderLanguage> VulkanDriver::getShaderLanguages(
 }
 
 void VulkanDriver::terminate() {
+    // Drain the async worker before stopping mJobQueue so any in-flight uploads can still push
+    // their completion callbacks onto mJobQueue and have their target handles reclaimed.
+    mAsyncWorker.runUntilComplete();
+
     // Flush all pending asynchronous tasks. Some tasks may end up posting follow-up operations to
     // the `ServiceThread` (e.g., via CountdownCallbackHandler or any user-provided handlers), which
     // is stopped at the end of this method. Tasks posted to the main thread (due to no user
@@ -504,6 +456,8 @@ void VulkanDriver::terminate() {
     mDefaultRenderTarget = {};
     mFallbackExternalTexture = {};
     mPipelineState = {};
+
+    mAsyncWorker.terminate();
 
     mQueryManager.terminate();
 
@@ -574,6 +528,9 @@ void VulkanDriver::tick(int) {
 
     // Destroy the resources of the readbacks that completed on the readPixels thread.
     mReadPixels.gc();
+
+    // Release target buffer handles for async uploads that completed on the async worker thread.
+    mAsyncWorker.reclaimRetiredTargets();
 }
 
 // Garbage collection should not occur too frequently, only about once per frame. Internally, the
@@ -592,6 +549,8 @@ void VulkanDriver::collectGarbage() {
     mPipelineCache.gc();
 
     mResourceManager.gc();
+
+    mAsyncWorker.gc();
 
 #if FVK_ENABLED(FVK_DEBUG_RESOURCE_LEAK)
     mResourceManager.print();
@@ -663,6 +622,7 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
     // regardless of flags, and before mResourceManager.gc()/drain() below.
     mCommands.updateFences();
     mReadPixels.gc();
+    mAsyncWorker.reclaimRetiredTargets();
     mCommands.gc();
     mDescriptorSetCache.gc();
 
@@ -677,6 +637,7 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
         mResourceManager.drain();
         mStagePool.evictAll();
         mBufferCache.evictAll();
+        mAsyncWorker.evictAll();
     } else {
         // Free what the retired command buffers released so the stage pool sees completed
         // segments as empty, then age out ref-counted transient caches.
@@ -685,6 +646,7 @@ void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
         mBufferCache.gc();
         mFramebufferCache.gcFramebuffers();
         mResourceManager.gc();
+        mAsyncWorker.gc();
     }
 
     // Do not advance mPipelineCache (or render passes in mFramebufferCache, which mPipelineCache
@@ -803,6 +765,7 @@ void VulkanDriver::finish(int dummy) {
     mCommands.gc();
 
     mReadPixels.runUntilComplete();
+    mAsyncWorker.runUntilComplete();
 }
 
 void VulkanDriver::createRenderPrimitiveR(Handle<HwRenderPrimitive> rph,
@@ -2252,6 +2215,13 @@ void VulkanDriver::updateIndexBufferCommon(resource_ptr<VulkanIndexBuffer> ib,
     scheduleDestroy(std::move(p));
 }
 
+void VulkanDriver::updateIndexBufferWithStaging(VulkanIndexBuffer* ib,
+        BufferDescriptor&& p, uint32_t byteOffset, VulkanCommandBuffer& commands,
+        VulkanStagePool& stagePool) {
+    ib->loadFromCpuWithStaging(commands, stagePool, p.buffer, byteOffset, p.size);
+    scheduleDestroy(std::move(p));
+}
+
 void VulkanDriver::updateIndexBuffer(Handle<HwIndexBuffer> ibh, BufferDescriptor&& p,
         uint32_t byteOffset) {
     auto ib = resource_ptr<VulkanIndexBuffer>::cast(&mResourceManager, ibh);
@@ -2269,13 +2239,25 @@ void VulkanDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuff
     // resource is still pending in the queue, the `cast` call inside the lambda will crash. So we
     // pass a resource_ptr instead, which is ref-counted.
     auto ib = promoteToAsync(resource_ptr<VulkanIndexBuffer>::cast(&mResourceManager, ibh));
-
-    getJobQueue()->push([this, ib, byteOffset,
-            bufferRelease = AsyncBufferRelease(this, std::move(p)),
-            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
-        updateIndexBufferCommon(ib, bufferRelease.detach(), byteOffset);
-        completion.schedule(AsyncCallStatus::COMPLETED);
-    }, jobId);
+    if (mAsyncWorker.isAvailable()) {
+        VulkanIndexBuffer* const ibPtr = ib.get();
+        mAsyncWorker.postUpdateJob(
+                ib,
+                [this, ibPtr, byteOffset,
+                        bufferRelease = AsyncBufferRelease(this, std::move(p))](
+                        VulkanCommandBuffer& commands, VulkanStagePool& stagePool) mutable {
+                    updateIndexBufferWithStaging(ibPtr, bufferRelease.detach(), byteOffset,
+                            commands, stagePool);
+                },
+                jobId, AsyncCompletion(this, handler, callback, user), getJobQueue());
+    } else {
+        getJobQueue()->push([this, ib, byteOffset,
+                bufferRelease = AsyncBufferRelease(this, std::move(p)),
+                completion = AsyncCompletion(this, handler, callback, user)]() mutable {
+            updateIndexBufferCommon(ib, bufferRelease.detach(), byteOffset);
+            completion.schedule(AsyncCallStatus::COMPLETED);
+        }, jobId);
+    }
 }
 
 void VulkanDriver::updateBufferObjectCommon(resource_ptr<VulkanBufferObject> bo,
@@ -2285,6 +2267,13 @@ void VulkanDriver::updateBufferObjectCommon(resource_ptr<VulkanBufferObject> bo,
                     bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size)) {
         commands->acquire(bo);
     }
+    scheduleDestroy(std::move(bd));
+}
+
+void VulkanDriver::updateBufferObjectWithStaging(VulkanBufferObject* bo,
+        BufferDescriptor&& bd, uint32_t byteOffset, VulkanCommandBuffer& commands,
+        VulkanStagePool& stagePool) {
+    bo->loadFromCpuWithStaging(commands, stagePool, bd.buffer, byteOffset, bd.size);
     scheduleDestroy(std::move(bd));
 }
 
@@ -2305,13 +2294,25 @@ void VulkanDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferOb
     // resource is still pending in the queue, the `cast` call inside the lambda will crash. So we
     // pass a resource_ptr instead, which is ref-counted.
     auto bo = promoteToAsync(resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh));
-
-    getJobQueue()->push([this, bo, byteOffset,
-            bufferRelease = AsyncBufferRelease(this, std::move(bd)),
-            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
-        updateBufferObjectCommon(bo, bufferRelease.detach(), byteOffset);
-        completion.schedule(AsyncCallStatus::COMPLETED);
-    }, jobId);
+    if (mAsyncWorker.isAvailable()) {
+        VulkanBufferObject* const boPtr = bo.get();
+        mAsyncWorker.postUpdateJob(
+                bo,
+                [this, boPtr, byteOffset,
+                        bufferRelease = AsyncBufferRelease(this, std::move(bd))](
+                        VulkanCommandBuffer& commands, VulkanStagePool& stagePool) mutable {
+                    updateBufferObjectWithStaging(boPtr, bufferRelease.detach(), byteOffset,
+                            commands, stagePool);
+                },
+                jobId, AsyncCompletion(this, handler, callback, user), getJobQueue());
+    } else {
+        getJobQueue()->push([this, bo, byteOffset,
+                bufferRelease = AsyncBufferRelease(this, std::move(bd)),
+                completion = AsyncCompletion(this, handler, callback, user)]() mutable {
+            updateBufferObjectCommon(bo, bufferRelease.detach(), byteOffset);
+            completion.schedule(AsyncCallStatus::COMPLETED);
+        }, jobId);
+    }
 }
 
 void VulkanDriver::updateBufferObjectUnsynchronized(Handle<HwBufferObject> boh,

@@ -48,6 +48,15 @@ public:
     VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
             uint32_t byteOffset, uint32_t numBytes);
 
+    // Uploads `numBytes` of `cpuData` at `byteOffset` by always recording a staging copy into
+    // `cmdbuf` using `stagePool`. Unlike loadFromCpu(), this never bypasses staging, does not
+    // touch mStagePool or mAllocator, does not read or update command-buffer ages, and does not
+    // call cmdbuf.acquire(mBuffer). The caller must keep this proxy's owning resource alive until
+    // `cmdbuf` finishes executing, making this safe to call from an independent worker thread
+    // (such as VulkanAsyncWorker).
+    void loadFromCpuWithStaging(VulkanCommandBuffer& cmdbuf, VulkanStagePool& stagePool,
+            const void* cpuData, uint32_t byteOffset, uint32_t numBytes);
+
     VkBuffer getVkBuffer() const noexcept;
 
     // Records that `commands` reads from this buffer: the command buffer holds the backing
@@ -58,6 +67,9 @@ public:
             fvkutils::CommandBufferAgeCounter const& ageCounter);
 
 private:
+    void recordStagingCopy(VulkanCommandBuffer& cmdbuf, VulkanStagePool& stagePool,
+            const void* cpuData, uint32_t byteOffset, uint32_t numBytes, bool issueBarrier);
+
     VulkanBufferBinding getBinding() const noexcept;
 
     bool const mStagingBufferBypassEnabled;
