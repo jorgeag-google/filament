@@ -33,6 +33,7 @@ using namespace filament::app;
 
 #define FILAMENT_SAMPLES_LIST(V)                                                                   \
     V(hellotriangle)                                                                               \
+    V(helloasync)                                                                                  \
     V(hellomorphing)                                                                               \
     V(hellopbr)                                                                                    \
     V(helloskinning)                                                                               \
