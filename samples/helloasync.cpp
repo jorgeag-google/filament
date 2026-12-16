@@ -36,19 +36,20 @@
 #include <filament/View.h>
 
 #include <utils/EntityManager.h>
-#include <utils/getopt.h>
-#include <utils/Path.h>
+#include <utils/Log.h>
 
 #include <samples/SampleConfig.h>
 #include <stb_image.h>
 
-#include <iostream> // for cerr
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 using namespace filament;
 using utils::Entity;
 using utils::EntityManager;
-using utils::Path;
 using MinFilter = TextureSampler::MinFilter;
 using MagFilter = TextureSampler::MagFilter;
 using AsyncCallStatus = backend::AsyncCallStatus;
@@ -95,22 +96,17 @@ struct App {
             (OBJECT_COUNT + OBJECT_COUNT_PER_ROW - 1) / OBJECT_COUNT_PER_ROW;
 
     // For demonstration purposes, we load one image and it is shared for every ObjectData instance.
-    int imageWidth;
-    int imageHeight;
-    int imageChannels;
+    int imageWidth = 0;
+    int imageHeight = 0;
+    int imageChannels = 0;
 
-    struct StbImageDeleter {
-        void operator()(stbi_uc* p) const {
-            // We delay freeing the stb image until after the engine has completely shut down. This
-            // ensures the data remains valid while the engine flushing pending tasks (see
-            // `updateTexture`).
-            // Note: This cleanup is specific to this sample because the image is shared across
-            // multiple objects. In a standard application, memory should be released via the
-            // cleanup callback in `PixelBufferDescriptor`. (see `updateTexture`)
-            stbi_image_free(p);
-        }
-    };
-    std::unique_ptr<stbi_uc, StbImageDeleter> imageData;
+    // We keep the decoded image data alive until after the engine has completely shut down (when
+    // App is destroyed). This ensures the data remains valid while the engine flushes pending
+    // tasks (see `updateTexture`).
+    // Note: This cleanup is specific to this sample because the image is shared across multiple
+    // objects. In a standard application, memory should be released via the cleanup callback in
+    // `PixelBufferDescriptor` (see `updateTexture`).
+    std::vector<uint8_t> imageData;
 
     // Object data associated with a single renderable object.
     struct ObjectData {
@@ -188,14 +184,63 @@ struct App {
 
         utils::Invocable<void()> command = [this]() {
             auto buf = loader->load("textures/Moss_01/Moss_01_Color.png");
+            stbi_uc* decoded = nullptr;
             if (!buf.empty()) {
-                imageData.reset(stbi_load_from_memory(buf.data(), (int) buf.size(), &imageWidth,
-                        &imageHeight, &imageChannels, 4));
+                decoded = stbi_load_from_memory(buf.data(), (int) buf.size(), &imageWidth,
+                        &imageHeight, &imageChannels, 4);
             }
-            if (!imageData) {
-                std::cerr << "The texture could not be loaded" << std::endl;
-                exit(1);
+            if (!decoded) {
+                utils::slog.e << "The texture could not be loaded" << utils::io::endl;
+                return;
             }
+
+#ifdef __ANDROID__
+            // 400 copies of a 2048x2048 RGBA8 texture require ~6.4 GiB of GPU memory, which
+            // exceeds typical Android device limits. Downsample once after decoding to bound
+            // total texture memory (~100 MiB) while preserving all 400 asynchronous resource
+            // chains.
+            constexpr int MAX_ANDROID_TEXTURE_DIM = 256;
+            if (imageWidth > MAX_ANDROID_TEXTURE_DIM || imageHeight > MAX_ANDROID_TEXTURE_DIM) {
+                int scale = 1;
+                while (imageWidth / scale > MAX_ANDROID_TEXTURE_DIM ||
+                        imageHeight / scale > MAX_ANDROID_TEXTURE_DIM) {
+                    scale *= 2;
+                }
+                const int dstWidth = std::max(1, imageWidth / scale);
+                const int dstHeight = std::max(1, imageHeight / scale);
+                imageData.resize(static_cast<size_t>(dstWidth) * dstHeight * 4);
+                const uint32_t area = static_cast<uint32_t>(scale * scale);
+                for (int y = 0; y < dstHeight; ++y) {
+                    for (int x = 0; x < dstWidth; ++x) {
+                        uint32_t sum[4] = { 0, 0, 0, 0 };
+                        for (int sy = 0; sy < scale; ++sy) {
+                            const int srcY = std::min(y * scale + sy, imageHeight - 1);
+                            for (int sx = 0; sx < scale; ++sx) {
+                                const int srcX = std::min(x * scale + sx, imageWidth - 1);
+                                const size_t srcIdx =
+                                        (static_cast<size_t>(srcY) * imageWidth + srcX) * 4;
+                                sum[0] += decoded[srcIdx + 0];
+                                sum[1] += decoded[srcIdx + 1];
+                                sum[2] += decoded[srcIdx + 2];
+                                sum[3] += decoded[srcIdx + 3];
+                            }
+                        }
+                        const size_t dstIdx = (static_cast<size_t>(y) * dstWidth + x) * 4;
+                        imageData[dstIdx + 0] = static_cast<uint8_t>(sum[0] / area);
+                        imageData[dstIdx + 1] = static_cast<uint8_t>(sum[1] / area);
+                        imageData[dstIdx + 2] = static_cast<uint8_t>(sum[2] / area);
+                        imageData[dstIdx + 3] = static_cast<uint8_t>(sum[3] / area);
+                    }
+                }
+                imageWidth = dstWidth;
+                imageHeight = dstHeight;
+            } else
+#endif
+            {
+                const size_t byteCount = static_cast<size_t>(imageWidth) * imageHeight * 4;
+                imageData.assign(decoded, decoded + byteCount);
+            }
+            stbi_image_free(decoded);
         };
 
         if (callback) {
@@ -233,8 +278,7 @@ struct App {
         }
 
         auto* data = static_cast<ObjectData*>(user);
-        Texture::PixelBufferDescriptor buffer(imageData.get(),
-                static_cast<size_t>(imageWidth * imageHeight * 4),
+        Texture::PixelBufferDescriptor buffer(imageData.data(), imageData.size(),
                 Texture::Format::RGBA, Texture::Type::UBYTE
                 // Don't destroy the loaded image since it needs to be reused.
                 /*, (Texture::PixelBufferDescriptor::Callback)&stbi_image_free*/);
@@ -390,11 +434,35 @@ struct App {
 
 std::unique_ptr<FilamentApp2> createSampleApp(SampleConfig config,
         filament::app::DisplayManager* dm, filament::app::AssetLoader* loader) {
+    if (config.asynchronousMode == backend::AsynchronousMode::NONE) {
+        config.asynchronousMode = backend::AsynchronousMode::THREAD_PREFERRED;
+    }
+
     auto app = std::make_shared<App>();
     app->config = config;
     app->loader = loader;
 
-    auto setup = [app](Engine* engine, View* view, Scene* scene) {
+    auto updateCameraProjection = [app](View* view) {
+        if (!app->cam) {
+            return;
+        }
+        const uint32_t w = view->getViewport().width;
+        const uint32_t h = view->getViewport().height;
+        if (w == 0 || h == 0) {
+            return;
+        }
+        constexpr float ZOOM = 12.0f;
+        const float aspect = static_cast<float>(w) / static_cast<float>(h);
+        if (aspect >= 1.0f) {
+            app->cam->setProjection(Camera::Projection::ORTHO,
+                    -ZOOM * aspect, ZOOM * aspect, -ZOOM, ZOOM, -1, 1);
+        } else {
+            app->cam->setProjection(Camera::Projection::ORTHO,
+                    -ZOOM, ZOOM, -ZOOM / aspect, ZOOM / aspect, -1, 1);
+        }
+    };
+
+    auto setup = [app, updateCameraProjection](Engine* engine, View* view, Scene* scene) {
         app->engine = engine;
         app->scene = scene;
 
@@ -404,10 +472,7 @@ std::unique_ptr<FilamentApp2> createSampleApp(SampleConfig config,
 
         app->camera = EntityManager::get().create();
         app->cam = engine->createCamera(app->camera);
-        const float zoom = 12.0;
-        const float aspect =
-                static_cast<float>(view->getViewport().width) / view->getViewport().height;
-        app->cam->setProjection(Camera::Projection::ORTHO, -zoom, zoom, -zoom, zoom, -1, 1);
+        updateCameraProjection(view);
         view->setCamera(app->cam);
         view->setPostProcessingEnabled(false);
 
@@ -438,7 +503,8 @@ std::unique_ptr<FilamentApp2> createSampleApp(SampleConfig config,
             // never ran, so the resource it was meant to populate is not usable: the chain has to
             // stop there instead of moving on to a stage that would read an empty resource.
             app->onLoadImageComplete = [app](void* user, AsyncCallStatus status) {
-                if (status == AsyncCallStatus::CANCELED || app->shuttingDown) {
+                if (status == AsyncCallStatus::CANCELED || app->shuttingDown ||
+                        app->imageData.empty()) {
                     return;
                 }
                 // Initiate loading multiple renderables at the same time.
@@ -495,17 +561,19 @@ std::unique_ptr<FilamentApp2> createSampleApp(SampleConfig config,
         } else {
             // Load an image once as it is shared across all objects
             app->loadImage();
-            // Load renderables synchronously
-            for (int i = 0; i < App::OBJECT_COUNT; ++i) {
-                void* data = &app->objectData[i];
-                app->createTexture(data);
-                app->updateTexture(data);
-                app->createMaterialInstance(data);
-                app->createVertexBuffer(data);
-                app->updateVertexBuffer(data);
-                app->createIndexBuffer(data);
-                app->updateIndexBuffer(data);
-                app->createRenderable(data);
+            if (!app->imageData.empty()) {
+                // Load renderables synchronously
+                for (int i = 0; i < App::OBJECT_COUNT; ++i) {
+                    void* data = &app->objectData[i];
+                    app->createTexture(data);
+                    app->updateTexture(data);
+                    app->createMaterialInstance(data);
+                    app->createVertexBuffer(data);
+                    app->updateVertexBuffer(data);
+                    app->createIndexBuffer(data);
+                    app->updateIndexBuffer(data);
+                    app->createRenderable(data);
+                }
             }
         }
     };
@@ -515,10 +583,21 @@ std::unique_ptr<FilamentApp2> createSampleApp(SampleConfig config,
         // completion callbacks after cleanup.
         app->shuttingDown = true;
 
+        // Break the std::shared_ptr<App> reference cycles held by stored completion callbacks so
+        // App (and its imageData) is destroyed after Engine::destroy() completes.
+        app->onLoadImageComplete = nullptr;
+        app->onCreateTextureComplete = nullptr;
+        app->onTextureUpdateComplete = nullptr;
+        app->onCreateVertexBufferComplete = nullptr;
+        app->onVertexBufferUpdateComplete = nullptr;
+        app->onCreateIndexBufferComplete = nullptr;
+        app->onIndexBufferUpdateComplete = nullptr;
+
         for (int i = 0; i < App::OBJECT_COUNT; ++i) {
             auto& data = app->objectData[i];
             if (data.renderable) {
                 engine->destroy(data.renderable);
+                EntityManager::get().destroy(data.renderable);
             }
             if (data.matInstance) {
                 engine->destroy(data.matInstance);
@@ -549,6 +628,9 @@ std::unique_ptr<FilamentApp2> createSampleApp(SampleConfig config,
     auto fApp = samples::getBuilder(config, dm, loader)
                         .setup(setup)
                         .cleanup(cleanup)
+                        .resize([updateCameraProjection](Engine*, View* view) {
+                            updateCameraProjection(view);
+                        })
                         .animation([app](Engine* engine, View* view, double now) {
                             auto& tm = engine->getTransformManager();
                             for (int i = 0; i < App::OBJECT_COUNT; ++i) {
@@ -580,7 +662,6 @@ int main(int argc, char** argv) {
     auto dm = samples::getDisplayManager(config);
     auto loader = samples::getAssetLoader(config);
     auto app = createSampleApp(config, dm.get(), loader.get());
-    app->run();
-    return 0;
+    return samples::runApp(std::move(app), std::move(dm), std::move(loader));
 }
 #endif
