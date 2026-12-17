@@ -106,17 +106,17 @@ class SampleRenderThread(
     // ---- UI thread API. ----
 
     /**
-     * Replaces the current sample with [name]. Returns the generation identifying this request,
-     * which is passed back to [onFirstFrame] and [onLoadFailed].
+     * Replaces the current sample with [name] running on [backend]. Returns the generation
+     * identifying this request, which is passed back to [onFirstFrame] and [onLoadFailed].
      */
-    fun loadSample(name: String): Int {
+    fun loadSample(name: String, backend: String): Int {
         val gen = latestGeneration.incrementAndGet()
         handler.post {
             if (gen != latestGeneration.get()) {
                 return@post
             }
             destroySample()
-            createSample(name, gen)
+            createSample(name, backend, gen)
         }
         return gen
     }
@@ -195,10 +195,10 @@ class SampleRenderThread(
 
     // ---- Render thread. ----
 
-    private fun createSample(name: String, gen: Int) {
-        val handle = nCreateSample(name, assetLoader)
+    private fun createSample(name: String, backend: String, gen: Int) {
+        val handle = nCreateSample(name, backend, assetLoader)
         if (handle == 0L) {
-            Log.e(TAG, "Failed to create sample '$name'")
+            Log.e(TAG, "Failed to create sample '$name' with backend '$backend'")
             uiHandler.post { onLoadFailed(gen) }
             return
         }
@@ -344,7 +344,7 @@ class SampleRenderThread(
     private external fun nDestroyAssetLoader(loader: Long)
 
     // Returns a handle owning the sample and its display manager, or 0 on failure.
-    private external fun nCreateSample(name: String, loader: Long): Long
+    private external fun nCreateSample(name: String, backend: String, loader: Long): Long
     private external fun nDestroySample(sample: Long)
 
     private external fun nOnSurfaceCreated(sample: Long, window: Long)

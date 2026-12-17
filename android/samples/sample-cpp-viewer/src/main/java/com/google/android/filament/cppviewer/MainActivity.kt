@@ -31,24 +31,43 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.ProgressBar
 import android.widget.Spinner
+import android.widget.Toast
 
 
 class MainActivity : Activity() {
 
+    private enum class Backend(val displayName: String, val cliName: String) {
+        OPENGL("OpenGL", "opengl"),
+        VULKAN("Vulkan", "vulkan");
+
+        override fun toString(): String = displayName
+
+        companion object {
+            fun fromExtra(value: String): Backend? =
+                entries.firstOrNull { it.cliName.equals(value, ignoreCase = true) }
+        }
+    }
+
     companion object {
         private const val TAG = "CppViewer"
         private const val EXTRA_SAMPLE = "sample"
+        private const val EXTRA_BACKEND = "backend"
     }
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var loadingIndicator: ProgressBar
+    private lateinit var sampleSpinner: Spinner
+    private lateinit var backendSpinner: Spinner
     private lateinit var renderThread: SampleRenderThread
 
-    // The generation of the most recent loadSample() request. The loading indicator is hidden
-    // only when this request finishes, so results from superseded requests are ignored.
+    // The generation of the most recent loadSelectedSample() request. The loading indicator is
+    // hidden only when this request finishes, so results from superseded requests are ignored.
     private var currentGeneration = 0
 
     private lateinit var samples: List<String>
+    private val backends: List<Backend> = Backend.entries
+    private var loadedSample: String? = null
+    private var loadedBackend: Backend? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -71,48 +90,50 @@ class MainActivity : Activity() {
             onFirstFrame = { gen -> onSampleReady(gen) },
             onLoadFailed = { gen ->
                 Log.e(TAG, "Sample failed to load")
+                if (!isDestroyed && gen == currentGeneration) {
+                    Toast.makeText(
+                        this,
+                        "Failed to load $loadedSample (${loadedBackend?.displayName})",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
                 onSampleReady(gen)
             },
         )
 
-        val spinner: Spinner = findViewById(R.id.sample_spinner)
-        // The spinner reserves room for the dropdown arrow at its end. Padding the start of the
-        // selected item by the same amount centers the sample name across the whole bar. The
-        // spinner's own padding is left alone, because it also positions the dropdown list.
-        val arrowSpace = spinner.paddingEnd - spinner.paddingStart
-        val adapter = object : ArrayAdapter<String>(
-            this, android.R.layout.simple_spinner_item, samples) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val view = super.getView(position, convertView, parent)
-                // Recycled views already carry the extra padding.
-                if (convertView == null) {
-                    view.setPaddingRelative(view.paddingStart + arrowSpace, view.paddingTop,
-                        view.paddingEnd, view.paddingBottom)
-                }
-                return view
-            }
-        }
-        adapter.setDropDownViewResource(R.layout.spinner_dropdown_item)
-        spinner.adapter = adapter
+        sampleSpinner = findViewById(R.id.sample_spinner)
+        backendSpinner = findViewById(R.id.backend_spinner)
+        setupSpinner(sampleSpinner, samples)
+        setupSpinner(backendSpinner, backends)
 
-        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>, view: View?, position: Int, id: Long) {
-                loadSample(samples[position])
-            }
-            override fun onNothingSelected(parent: AdapterView<*>) {}
-        }
-
-        // Allows launching a specific sample, for example:
+        // Allows launching a specific sample and/or backend, for example:
         //   adb shell am start -n com.google.android.filament.cppviewer/.MainActivity \
-        //       --es sample suzanne
+        //       --es sample suzanne --es backend vulkan
         intent.getStringExtra(EXTRA_SAMPLE)?.let { name ->
             val index = samples.indexOf(name)
             if (index >= 0) {
-                spinner.setSelection(index)
+                sampleSpinner.setSelection(index, false)
             } else {
                 Log.w(TAG, "Unknown sample '$name'; available samples: $samples")
             }
         }
+        intent.getStringExtra(EXTRA_BACKEND)?.let { name ->
+            val backend = Backend.fromExtra(name)
+            if (backend != null) {
+                backendSpinner.setSelection(backends.indexOf(backend), false)
+            } else {
+                Log.w(TAG, "Unknown backend '$name'; available backends: ${backends.map { it.cliName }}")
+            }
+        }
+
+        val selectionListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>, view: View?, position: Int, id: Long) {
+                loadSelectedSample()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>) {}
+        }
+        sampleSpinner.onItemSelectedListener = selectionListener
+        backendSpinner.onItemSelectedListener = selectionListener
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
@@ -135,8 +156,41 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun loadSample(name: String) {
-        currentGeneration = renderThread.loadSample(name)
+    private fun <T> setupSpinner(spinner: Spinner, items: List<T>) {
+        // The spinner reserves room for the dropdown arrow at its end. Padding the start of the
+        // selected item by the same amount centers the label across the whole bar. The
+        // spinner's own padding is left alone, because it also positions the dropdown list.
+        val arrowSpace = spinner.paddingEnd - spinner.paddingStart
+        val adapter = object : ArrayAdapter<T>(
+            this, android.R.layout.simple_spinner_item, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = super.getView(position, convertView, parent)
+                // Recycled views already carry the extra padding.
+                if (convertView == null) {
+                    view.setPaddingRelative(view.paddingStart + arrowSpace, view.paddingTop,
+                        view.paddingEnd, view.paddingBottom)
+                }
+                return view
+            }
+        }
+        adapter.setDropDownViewResource(R.layout.spinner_dropdown_item)
+        spinner.adapter = adapter
+    }
+
+    private fun loadSelectedSample() {
+        val sampleIndex = sampleSpinner.selectedItemPosition
+        val backendIndex = backendSpinner.selectedItemPosition
+        if (sampleIndex !in samples.indices || backendIndex !in backends.indices) {
+            return
+        }
+        val sample = samples[sampleIndex]
+        val backend = backends[backendIndex]
+        if (sample == loadedSample && backend == loadedBackend) {
+            return
+        }
+        loadedSample = sample
+        loadedBackend = backend
+        currentGeneration = renderThread.loadSample(sample, backend.cliName)
         loadingIndicator.visibility = View.VISIBLE
     }
 

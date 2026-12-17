@@ -19,19 +19,24 @@
 
 #include <filamentapp/FilamentApp2.h>
 
+#include <filament/Engine.h>
+
 #include <private/backend/VirtualMachineEnv.h>
 
 #include <utils/CString.h>
 #include <utils/FixedCapacityVector.h>
 
 #include <android/asset_manager_jni.h>
+#include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
 #include <samples/SampleConfig.h>
 #include <samples/SampleDispatcher.h>
 
+#include <exception>
 #include <memory>
+#include <string_view>
 
 using filament::app::AndroidDisplayManager;
 
@@ -47,6 +52,16 @@ struct NativeSample {
 
 NativeSample* toSample(jlong handle) {
     return reinterpret_cast<NativeSample*>(handle);
+}
+
+filament::Engine::Backend parseBackend(std::string_view name) {
+    if (name == "opengl") {
+        return filament::Engine::Backend::OPENGL;
+    }
+    if (name == "vulkan") {
+        return filament::Engine::Backend::VULKAN;
+    }
+    return filament::Engine::Backend::DEFAULT;
 }
 
 } // namespace
@@ -119,13 +134,18 @@ Java_com_google_android_filament_cppviewer_SampleRenderThread_nDestroyAssetLoade
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_google_android_filament_cppviewer_SampleRenderThread_nCreateSample(JNIEnv* env,
-        jobject thiz, jstring sampleName, jlong nativeLoader) {
+        jobject thiz, jstring sampleName, jstring backendName, jlong nativeLoader) {
     const char* nameStr = env->GetStringUTFChars(sampleName, nullptr);
     utils::CString name(nameStr);
     env->ReleaseStringUTFChars(sampleName, nameStr);
 
+    const char* backendStr = env->GetStringUTFChars(backendName, nullptr);
+    utils::CString backend(backendStr);
+    env->ReleaseStringUTFChars(backendName, backendStr);
+
     SampleConfig config;
     config.title = utils::CString(name.c_str());
+    config.backend = parseBackend(backend.c_str());
 
     auto sample = std::make_unique<NativeSample>();
     sample->app = samples::dispatchSample(name, config, &sample->displayManager,
@@ -135,7 +155,23 @@ Java_com_google_android_filament_cppviewer_SampleRenderThread_nCreateSample(JNIE
     }
     // init() creates the Engine. This must run on the render thread, because the Engine must
     // also be used and destroyed on the thread that created it.
+#ifdef __EXCEPTIONS
+    try {
+        sample->app->init();
+    } catch (const std::exception& e) {
+        __android_log_print(ANDROID_LOG_ERROR, "CppViewer",
+                "Failed to initialize sample '%s' on backend '%s': %s",
+                name.c_str(), backend.c_str(), e.what());
+        return 0;
+    } catch (...) {
+        __android_log_print(ANDROID_LOG_ERROR, "CppViewer",
+                "Failed to initialize sample '%s' on backend '%s'",
+                name.c_str(), backend.c_str());
+        return 0;
+    }
+#else
     sample->app->init();
+#endif
     return reinterpret_cast<jlong>(sample.release());
 }
 
